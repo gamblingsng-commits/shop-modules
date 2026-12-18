@@ -1,0 +1,33 @@
+name: Build Shop Modules
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 8.0
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Build Shop_Trails
+        run: dotnet publish Shop_Trails/Shop_Trails.csproj -c Release -o out/plugins/Shop_Trails
+
+      - name: Build Shop_Pets
+        run: dotnet publish Shop_Pets/Shop_Pets.csproj -c Release -o out/plugins/Shop_Pets
+
+      - name: Build Shop_Particles
+        run: dotnet publish Shop_Particles/Shop_Particles.csproj -c Release -o out/plugins/Shop_Particles
+
+      - name: Upload Ready Server Archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: Ready_Shop_Modules_For_Server
+          path: out/
