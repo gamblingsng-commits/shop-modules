@@ -1,261 +1,236 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
 using System.Text.Json;
 using CounterStrikeSharp.API;
 using CounterStrikeSharp.API.Core;
-using CounterStrikeSharp.API.Modules.Entities.Constants;
+using CounterStrikeSharp.API.Core.Capabilities;
 using CounterStrikeSharp.API.Modules.Utils;
 using ShopAPI;
 
 namespace Shop_Pets;
 
-public class PetItemConfig
+public class PetItem
 {
-    public string UniqueName { get; set; } = "";
+    public string Key { get; set; } = "";
     public string Name { get; set; } = "";
-    public string ModelPath { get; set; } = "";
-    public float Scale { get; set; } = 1.0f;
-    public float HeightOffset { get; set; } = 15.0f;
-    public string IdleAnimation { get; set; } = "";
-    public int BuyPrice { get; set; } = 1500;
+    public string Model { get; set; } = "";
+    public int Price { get; set; } = 1500;
     public int SellPrice { get; set; } = 750;
-    public int Duration { get; set; } = 0;
+    public int Duration { get; set; } = 2592000;
+    public float Scale { get; set; } = 1.0f;
 }
 
-public class ShopPetsConfig
+public class PetsConfig
 {
-    public string CategoryName { get; set; } = "pets";
-    public string CategoryDisplay { get; set; } = "Питомцы";
-    public List<PetItemConfig> Pets { get; set; } = new()
+    public string CategoryName { get; set; } = "Питомцы";
+    public List<PetItem> Items { get; set; } = new()
     {
-        new PetItemConfig
-        {
-            UniqueName = "pet_chicken",
-            Name = "Боевая курица",
-            ModelPath = "models/chicken/chicken.vmdl",
-            Scale = 1.15f,
-            HeightOffset = 2.0f,
-            IdleAnimation = "idle01",
-            BuyPrice = 1000,
-            SellPrice = 500,
-            Duration = 0
-        },
-        new PetItemConfig
-        {
-            UniqueName = "pet_drone",
-            Name = "Мини-дрон",
-            ModelPath = "models/props_survival/drone/br_drone.vmdl",
-            Scale = 0.55f,
-            HeightOffset = 58.0f,
-            IdleAnimation = "",
-            BuyPrice = 2000,
-            SellPrice = 1000,
-            Duration = 0
-        },
-        new PetItemConfig
-        {
-            UniqueName = "pet_c4",
-            Name = "Летающая C4",
-            ModelPath = "models/weapons/w_ied.vmdl",
-            Scale = 1.3f,
-            HeightOffset = 55.0f,
-            IdleAnimation = "",
-            BuyPrice = 1500,
-            SellPrice = 750,
-            Duration = 0
-        }
+        new PetItem { Key = "pet_c4", Name = "Летающая C4", Model = "models/weapons/w_ied.vmdl", Price = 1500, SellPrice = 750, Duration = 2592000, Scale = 1.2f },
+        new PetItem { Key = "pet_flash", Name = "Световая граната", Model = "models/weapons/w_eq_flashbang_dropped.vmdl", Price = 1200, SellPrice = 600, Duration = 2592000, Scale = 1.4f },
+        new PetItem { Key = "pet_smoke", Name = "Дымовая граната", Model = "models/weapons/w_eq_smokegrenade_dropped.vmdl", Price = 1200, SellPrice = 600, Duration = 2592000, Scale = 1.4f },
+        new PetItem { Key = "pet_he", Name = "Осколочная граната", Model = "models/weapons/w_eq_fraggrenade_dropped.vmdl", Price = 1300, SellPrice = 650, Duration = 2592000, Scale = 1.4f }
     };
 }
 
 public class ShopPets : BasePlugin
 {
     public override string ModuleName => "[SHOP] Pets";
-    public override string ModuleVersion => "1.0.0";
-    public override string ModuleAuthor => "NX Project";
+    public override string ModuleVersion => "1.0.2";
+    public override string ModuleAuthor => "NXProject";
 
-    private IShopApi? _api;
-    private ShopPetsConfig _config = new();
-    private readonly PetItemConfig?[] _activePet = new PetItemConfig?[65];
-    private readonly CDynamicProp?[] _petEnt = new CDynamicProp?[65];
+    private IShopApi? _shopApi;
+    private readonly PluginCapability<IShopApi> _shopCapability = new("shop:core");
+    private PetsConfig _config = new();
+    private readonly Dictionary<int, string> _equippedPet = new();
+    private readonly Dictionary<int, CDynamicProp> _petEntities = new();
+    private readonly Dictionary<int, PetItem> _itemById = new();
 
     public override void Load(bool hotReload)
     {
         LoadConfig();
-
         RegisterListener<Listeners.OnServerPrecacheResources>(manifest =>
         {
-            foreach (var p in _config.Pets)
+            foreach (var item in _config.Items)
             {
-                if (!string.IsNullOrWhiteSpace(p.ModelPath))
-                    manifest.AddResource(p.ModelPath);
+                if (!string.IsNullOrWhiteSpace(item.Model))
+                    manifest.AddResource(item.Model);
             }
+        });
+
+        RegisterEventHandler<EventPlayerSpawn>((@event, info) =>
+        {
+            var player = @event.Userid;
+            if (player != null && player.IsValid && !player.IsBot)
+                Server.NextFrame(() => SpawnPet(player));
+            return HookResult.Continue;
+        });
+
+        RegisterEventHandler<EventPlayerDeath>((@event, info) =>
+        {
+            var player = @event.Userid;
+            if (player != null && player.IsValid)
+                RemovePetEntity(player.Slot);
+            return HookResult.Continue;
         });
 
         RegisterListener<Listeners.OnTick>(OnTick);
         RegisterListener<Listeners.OnClientDisconnect>(slot =>
         {
-            _activePet[slot] = null;
-            RemovePet(slot);
-        });
-
-        RegisterEventHandler<EventPlayerSpawn>((ev, _) =>
-        {
-            var player = ev.Userid;
-            if (player != null && player.IsValid && !player.IsBot)
-            {
-                Server.NextFrame(() =>
-                {
-                    if (player.IsValid && _activePet[player.Slot] != null)
-                        SpawnPet(player, _activePet[player.Slot]!);
-                });
-            }
-            return HookResult.Continue;
-        });
-
-        RegisterEventHandler<EventPlayerDeath>((ev, _) =>
-        {
-            var player = ev.Userid;
-            if (player != null && player.IsValid)
-                RemovePet(player.Slot);
-            return HookResult.Continue;
+            _equippedPet.Remove(slot);
+            RemovePetEntity(slot);
         });
     }
 
     public override void OnAllPluginsLoaded(bool hotReload)
     {
-        _api = IShopApi.Capability.Get();
-        if (_api == null) return;
-
-        _api.CreateCategory(_config.CategoryName, _config.CategoryDisplay);
-
-        Task.Run(async () =>
+        try
         {
-            foreach (var item in _config.Pets)
+            _shopApi = _shopCapability.Get();
+            if (_shopApi == null) return;
+
+            _shopApi.CreateCategory("pets", _config.CategoryName);
+            foreach (var item in _config.Items)
             {
-                int id = await _api.AddItem(item.UniqueName, item.Name, _config.CategoryName, item.BuyPrice, item.SellPrice, item.Duration, -1);
-                if (id > 0)
-                {
-                    Server.NextFrame(() =>
-                    {
-                        _api.SetItemCallbacks(id,
-                            onBuyItem: (player, itemId, cat, uName, buy, sell, dur, cnt) =>
-                            {
-                                _activePet[player.Slot] = item;
-                                SpawnPet(player, item);
-                                return HookResult.Continue;
-                            },
-                            onSellItem: (player, itemId, uName, sell) =>
-                            {
-                                if (_activePet[player.Slot]?.UniqueName == item.UniqueName)
-                                {
-                                    _activePet[player.Slot] = null;
-                                    RemovePet(player.Slot);
-                                }
-                                return HookResult.Continue;
-                            },
-                            onToggleItem: (player, itemId, uName, state) =>
-                            {
-                                if (state == 1)
-                                {
-                                    _activePet[player.Slot] = item;
-                                    SpawnPet(player, item);
-                                }
-                                else if (_activePet[player.Slot]?.UniqueName == item.UniqueName)
-                                {
-                                    _activePet[player.Slot] = null;
-                                    RemovePet(player.Slot);
-                                }
-                                return HookResult.Continue;
-                            });
-                    });
-                }
+                int id = _shopApi.AddItem(item.Key, item.Name, "pets", item.Price, item.SellPrice, item.Duration);
+                _itemById[id] = item;
+                _shopApi.SetItemCallbacks(id, OnClientBuy, OnClientSell, OnClientToggle);
             }
-        });
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[Shop_Pets] API Error: {ex.Message}");
+        }
     }
 
-    private void SpawnPet(CCSPlayerController player, PetItemConfig pet)
+    private HookResult OnClientBuy(CCSPlayerController player, int itemId, string categoryName, string uniqueName, int buyPrice, int sellPrice, int duration, int count)
+        => HookResult.Continue;
+
+    private HookResult OnClientSell(CCSPlayerController player, int itemId, string categoryName, string uniqueName, int sellPrice)
     {
-        RemovePet(player.Slot);
-        if (!player.IsValid || !player.PawnIsAlive || player.PlayerPawn.Value == null) return;
+        if (_equippedPet.TryGetValue(player.Slot, out var eq) && eq == uniqueName)
+        {
+            _equippedPet.Remove(player.Slot);
+            RemovePetEntity(player.Slot);
+        }
+        return HookResult.Continue;
+    }
+
+    private HookResult OnClientToggle(CCSPlayerController player, int itemId, string uniqueName, int state)
+    {
+        if (state == 1)
+        {
+            _equippedPet[player.Slot] = uniqueName;
+            SpawnPet(player);
+        }
+        else
+        {
+            _equippedPet.Remove(player.Slot);
+            RemovePetEntity(player.Slot);
+        }
+        return HookResult.Continue;
+    }
+
+    private void SpawnPet(CCSPlayerController player)
+    {
+        RemovePetEntity(player.Slot);
+        if (!player.IsValid || !player.PawnIsAlive) return;
+        if (!_equippedPet.TryGetValue(player.Slot, out var key)) return;
+
+        var item = _config.Items.Find(x => x.Key == key);
+        if (item == null || string.IsNullOrWhiteSpace(item.Model)) return;
 
         var pawn = player.PlayerPawn.Value;
-        var origin = pawn.AbsOrigin;
-        if (origin == null) return;
+        if (pawn == null || !pawn.IsValid || pawn.AbsOrigin == null) return;
 
         var prop = Utilities.CreateEntityByName<CDynamicProp>("prop_dynamic_override");
         if (prop == null) return;
 
-        prop.SetModel(pet.ModelPath);
-        prop.Collision.CollisionGroup = (byte)CollisionGroup.COLLISION_GROUP_NONE;
-        prop.Collision.SolidType = SolidType_t.SOLID_NONE;
-        prop.CBodyComponent!.SceneNode!.GetSkeletonInstance().Scale = pet.Scale;
-
-        prop.Teleport(new Vector(origin.X, origin.Y, origin.Z + pet.HeightOffset), pawn.EyeAngles, new Vector(0, 0, 0));
         prop.DispatchSpawn();
+        prop.SetModel(item.Model);
+        prop.Collision.CollisionGroup = 0;
 
-        if (!string.IsNullOrWhiteSpace(pet.IdleAnimation))
-            prop.AcceptInput("SetAnimation", value: pet.IdleAnimation);
-
-        _petEnt[player.Slot] = prop;
-    }
-
-    private void RemovePet(int slot)
-    {
-        var ent = _petEnt[slot];
-        if (ent != null && ent.IsValid)
-            ent.Remove();
-        _petEnt[slot] = null;
+        var pos = new Vector(pawn.AbsOrigin.X, pawn.AbsOrigin.Y, pawn.AbsOrigin.Z + 55f);
+        prop.Teleport(pos, pawn.AbsRotation ?? new QAngle(0, 0, 0), new Vector(0, 0, 0));
+        _petEntities[player.Slot] = prop;
     }
 
     private void OnTick()
     {
-        foreach (var player in Utilities.GetPlayers())
+        foreach (var kv in _petEntities)
         {
-            if (player == null || !player.IsValid || player.IsBot || !player.PawnIsAlive) continue;
-            var petCfg = _activePet[player.Slot];
-            var prop = _petEnt[player.Slot];
-            if (petCfg == null || prop == null || !prop.IsValid) continue;
+            var player = Utilities.GetPlayerFromSlot(kv.Key);
+            var prop = kv.Value;
+            if (player == null || !player.IsValid || !player.PawnIsAlive || prop == null || !prop.IsValid)
+                continue;
 
             var pawn = player.PlayerPawn.Value;
-            if (pawn == null || pawn.AbsOrigin == null || prop.AbsOrigin == null) continue;
+            if (pawn == null || !pawn.IsValid || pawn.AbsOrigin == null) continue;
 
-            float yawRad = pawn.EyeAngles.Y * (MathF.PI / 180.0f);
-            // Позиция сзади-справа от игрока (не мешает прицелу и не толкает при бхопе)
-            float targetX = pawn.AbsOrigin.X - MathF.Cos(yawRad) * 32.0f + MathF.Sin(yawRad) * 26.0f;
-            float targetY = pawn.AbsOrigin.Y - MathF.Sin(yawRad) * 32.0f - MathF.Cos(yawRad) * 26.0f;
-            float targetZ = pawn.AbsOrigin.Z + petCfg.HeightOffset;
+            var rot = pawn.AbsRotation ?? new QAngle(0, 0, 0);
+            float yawRad = rot.Y * (float)(Math.PI / 180.0);
+            float forwardX = (float)Math.Cos(yawRad);
+            float forwardY = (float)Math.Sin(yawRad);
+            float rightX = forwardY;
+            float rightY = -forwardX;
 
-            var cur = prop.AbsOrigin;
-            float distSq = (targetX - cur.X) * (targetX - cur.X) + (targetY - cur.Y) * (targetY - cur.Y) + (targetZ - cur.Z) * (targetZ - cur.Z);
+            float bobbing = (float)Math.Sin(Server.CurrentTime * 3.5f) * 4.0f;
+            var targetPos = new Vector(
+                pawn.AbsOrigin.X - forwardX * 32f + rightX * 28f,
+                pawn.AbsOrigin.Y - forwardY * 32f + rightY * 28f,
+                pawn.AbsOrigin.Z + 52f + bobbing
+            );
 
-            if (distSq > 90000f) // если игрок телепортировался (на MG картах) — мгновенно переносим питомца
+            var currentPos = prop.AbsOrigin;
+            if (currentPos != null)
             {
-                prop.Teleport(new Vector(targetX, targetY, targetZ), new QAngle(0, pawn.EyeAngles.Y, 0), new Vector(0, 0, 0));
+                float dx = targetPos.X - currentPos.X;
+                float dy = targetPos.Y - currentPos.Y;
+                float dz = targetPos.Z - currentPos.Z;
+                if (dx * dx + dy * dy + dz * dz > 40000f)
+                {
+                    prop.Teleport(targetPos, new QAngle(0, rot.Y, 0), new Vector(0, 0, 0));
+                }
+                else
+                {
+                    var smoothPos = new Vector(
+                        currentPos.X + dx * 0.18f,
+                        currentPos.Y + dy * 0.18f,
+                        currentPos.Z + dz * 0.18f
+                    );
+                    prop.Teleport(smoothPos, new QAngle(0, rot.Y, 0), new Vector(0, 0, 0));
+                }
             }
-            else
-            {
-                float lerp = 0.18f;
-                float nx = cur.X + (targetX - cur.X) * lerp;
-                float ny = cur.Y + (targetY - cur.Y) * lerp;
-                float nz = cur.Z + (targetZ - cur.Z) * lerp;
-                prop.Teleport(new Vector(nx, ny, nz), new QAngle(0, pawn.EyeAngles.Y, 0), new Vector(0, 0, 0));
-            }
+        }
+    }
+
+    private void RemovePetEntity(int slot)
+    {
+        if (_petEntities.TryGetValue(slot, out var prop))
+        {
+            if (prop != null && prop.IsValid)
+                prop.Remove();
+            _petEntities.Remove(slot);
         }
     }
 
     private void LoadConfig()
     {
-        string cfgDir = Path.Combine(Server.GameDirectory, "csgo/addons/counterstrikesharp/configs/plugins/Shop_Pets");
-        Directory.CreateDirectory(cfgDir);
-        string cfgPath = Path.Combine(cfgDir, "Shop_Pets.json");
-
-        if (!File.Exists(cfgPath))
+        string dir = Path.Combine(Server.GameDirectory, "csgo", "addons", "counterstrikesharp", "configs", "plugins", "Shop_Pets");
+        Directory.CreateDirectory(dir);
+        string path = Path.Combine(dir, "Shop_Pets.json");
+        if (File.Exists(path))
         {
-            var json = JsonSerializer.Serialize(_config, new JsonSerializerOptions { WriteIndented = true });
-            File.WriteAllText(cfgPath, json);
+            try
+            {
+                var loaded = JsonSerializer.Deserialize<PetsConfig>(File.ReadAllText(path));
+                if (loaded != null) _config = loaded;
+            }
+            catch { }
         }
         else
         {
-            var json = File.ReadAllText(cfgPath);
-            _config = JsonSerializer.Deserialize<ShopPetsConfig>(json) ?? new ShopPetsConfig();
+            File.WriteAllText(path, JsonSerializer.Serialize(_config, new JsonSerializerOptions { WriteIndented = true, Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping }));
         }
     }
 }
